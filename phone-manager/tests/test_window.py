@@ -15,6 +15,10 @@ OVERVIEW = device.Overview("Ada’s iPhone", "iPhone 13", "19.2", "F2LTEST", "+4
                            82, 87, 412, False)
 PHOTOS = [device.RemoteFile(f"/DCIM/100APPLE/IMG_{n:04}.{ext}", n * 1_700_000, datetime(2026, 11, n, 10, 5))
           for n, ext in ((9, "HEIC"), (8, "MOV"), (7, "JPG"))]
+MUSIC = device.Music([
+    device.Track(device.RemoteFile(f"/iTunes_Control/Music/F00/{n}.m4a", 8_100_000 + n, datetime(2020, 1, 1)),
+                 title, "The Examples", "First Light", n, 1, 200 + n)
+    for n, title in ((1, "Opening"), (2, "Harbour Road"), (3, "Last Bus"))], 2, True)
 APPS = [device.App("org.vlc", "VLC", "3.6", 210_000_000, True), device.App("com.bank", "Bank", "9.1", 95_000_000, False)]
 
 
@@ -39,6 +43,7 @@ def window(qapp, tmp_path, monkeypatch):
     monkeypatch.setattr(device, "overview", answer(OVERVIEW))
     monkeypatch.setattr(device, "list_photos", answer(PHOTOS))
     monkeypatch.setattr(device, "photo_preview", answer(None))
+    monkeypatch.setattr(device, "list_music", answer(MUSIC))
     monkeypatch.setattr(device, "list_apps", answer(APPS))
     monkeypatch.setattr(device, "list_documents", answer(
         [device.RemoteFile("/Documents/Holiday", 0, datetime(2026, 1, 2), True),
@@ -65,6 +70,12 @@ def test_connecting_and_unplugging(qapp, window):
     assert window.backups.back_up.isEnabled()
     window.tabs.setCurrentWidget(window.photos)
     wait(qapp, lambda: window.photos.table.model_.rows and window.job is None)
+    window.tabs.setCurrentWidget(window.music)
+    wait(qapp, lambda: window.music.table.model_.rows and window.job is None)
+    assert "2 more are copy-protected" in window.music.hint.text() and window.music.all.isEnabled()
+    window.music.search.setText("nothing like this")
+    assert not window.music.all.isEnabled()
+    window.music.search.clear()
     window.tabs.setCurrentWidget(window.apps)
     wait(qapp, lambda: window.apps.apps.model_.rows and window.job is None)
     assert not window.apps.add.isEnabled()

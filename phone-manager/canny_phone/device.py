@@ -8,9 +8,11 @@ import asyncio
 import os
 import posixpath
 import re
+import sqlite3
 import sys
+import tempfile
 from collections.abc import Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -29,6 +31,11 @@ from .backups import BackupError, backup_info, check_password, unfinished_marker
 
 PHOTO_TYPES = {".heic", ".heif", ".jpg", ".jpeg", ".png", ".gif", ".webp", ".dng", ".tif", ".tiff"}
 VIDEO_TYPES = {".mov", ".mp4", ".m4v"}
+MUSIC_TYPES = {".mp3", ".m4a", ".aac", ".wav", ".aif", ".aiff", ".alac", ".flac", ".m4b"}
+PROTECTED_TYPES = {".m4p", ".movpkg"}  # Apple Music downloads: only playable by the phone they are on
+MUSIC_FOLDER = "/iTunes_Control/Music"
+PURCHASES_FOLDER = "/Purchases"
+MUSIC_LIBRARY = "/iTunes_Control/iTunes/MediaLibrary.sqlitedb"
 PREVIEW_LIMIT = 40 * 1024 * 1024
 LOCKED = "Unlock it to connect"
 TRUST_TIMEOUT = 60
@@ -67,6 +74,24 @@ class RemoteFile:
     @property
     def name(self) -> str:
         return posixpath.basename(self.path)
+
+
+@dataclass(frozen=True)
+class Track:
+    file: RemoteFile
+    title: str
+    artist: str = ""
+    album: str = ""
+    number: int = 0
+    disc: int = 0
+    seconds: int = 0
+
+
+@dataclass
+class Music:
+    tracks: list[Track]
+    protected: int  # copy-protected files, left out of `tracks`
+    named: bool  # whether titles came from the phone's library
 
 
 @dataclass(frozen=True)
@@ -243,9 +268,8 @@ def _same_file(local: Path, remote: RemoteFile) -> bool:
     return stat.st_size == remote.size and abs(stat.st_mtime - remote.date.timestamp()) < 3
 
 
-async def _copy_file(afc, remote: RemoteFile, folder: Path, result: CopyResult) -> None:
+async def _copy_file(afc, remote: RemoteFile, target: Path, result: CopyResult) -> None:
     """Copies without overwriting, and without leaving a partial file under the real name."""
-    target = folder / safe_name(remote.name)
     candidate, number = target, 1
     while candidate.exists():
         if _same_file(candidate, remote):
@@ -275,15 +299,15 @@ async def _copy_many(afc, files: list[tuple[RemoteFile, Path]], progress: Progre
     result = CopyResult()
     total = sum(f.size for f, _ in files) or 1
     done = 0
-    for index, (remote, folder) in enumerate(files, 1):
-        progress(100 * done / total, f"Copying {index} of {len(files)}: {remote.name}")
+    for index, (remote, target) in enumerate(files, 1):
+        progress(100 * done / total, f"Copying {index} of {len(files)}: {target.name}")
         try:
-            folder.mkdir(parents=True, exist_ok=True)
-            await _copy_file(afc, remote, folder, result)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            await _copy_file(afc, remote, target, result)
         except Exception as error:
             if _is_fatal(error):
                 raise
-            result.failed.append(f"{remote.name}: {friendly_error(error)}")
+            result.failed.append(f"{target.name}: {friendly_error(error)}")
         done += remote.size
     progress(100, "Finished")
     return result
@@ -320,7 +344,7 @@ async def list_photos(udid: str, progress: Progress) -> list[RemoteFile]:
 
 async def copy_photos(udid: str, photos: list[RemoteFile], folder: Path, progress: Progress) -> CopyResult:
     async with connect(udid) as lockdown, AfcService(lockdown) as afc:
-        return await _copy_many(afc, [(p, Path(folder)) for p in photos], progress)
+        return await _copy_many(afc, [(p, Path(folder) / safe_name(p.name)) for p in photos], progress)
 
 
 async def photo_preview(udid: str, photo: RemoteFile) -> bytes | None:
@@ -336,6 +360,80 @@ async def photo_preview(udid: str, photo: RemoteFile) -> bytes | None:
         if posixpath.splitext(photo.name)[1].lower() in PHOTO_TYPES and photo.size <= PREVIEW_LIMIT:
             return await afc.get_file_contents(photo.path)
     return None
+
+
+# --- Music ----------------------------------------------------------------------------
+
+def _read_library(path: Path) -> dict[str, tuple]:
+    """Song details keyed by the file's path on the phone."""
+    with closing(sqlite3.connect(path)) as db:
+        rows = db.execute("""
+            SELECT b.path, x.location, x.title, r.item_artist, a.album, i.track_number, i.disc_number, x.total_time_ms
+            FROM item i JOIN item_extra x ON x.item_pid = i.item_pid
+            JOIN base_location b ON b.base_location_id = i.base_location_id
+            LEFT JOIN item_artist r ON r.item_artist_pid = i.item_artist_pid
+            LEFT JOIN album a ON a.album_pid = i.album_pid
+            WHERE x.location <> ''""").fetchall()
+    return {posixpath.join("/", folder or "", name): (title, artist or "", album or "", number or 0, disc or 0,
+                                                      round((length or 0) / 1000))
+            for folder, name, title, artist, album, number, disc, length in rows}
+
+
+async def _music_details(afc) -> dict[str, tuple] | None:
+    with tempfile.TemporaryDirectory(prefix="canny-phone-") as temp:
+        local = Path(temp) / "library"
+        try:
+            await afc.pull(MUSIC_LIBRARY, str(local), progress_bar=False)
+            # The newest changes sit in a separate journal until the phone tidies up
+            for name in await afc.listdir(posixpath.dirname(MUSIC_LIBRARY)):
+                if name == posixpath.basename(MUSIC_LIBRARY) + "-wal":
+                    await afc.pull(MUSIC_LIBRARY + "-wal", str(local) + "-wal", progress_bar=False)
+            return await asyncio.to_thread(_read_library, local)
+        except (pmd.AfcException, sqlite3.Error):
+            return None
+
+
+async def list_music(udid: str, progress: Progress) -> Music:
+    async def inside(folder):
+        try:
+            return await _list_folder(afc, folder)
+        except pmd.AfcFileNotFoundError:  # this phone has never held any
+            return []
+
+    async with connect(udid) as lockdown, AfcService(lockdown) as afc:
+        progress(0, "Looking through music")
+        found = await inside(PURCHASES_FOLDER)
+        folders = [f for f in await inside(MUSIC_FOLDER) if f.is_folder]
+        for index, folder in enumerate(folders):
+            progress(100 * index / len(folders), "Looking through music")
+            found += await inside(folder.path)
+        details = await _music_details(afc)
+
+    tracks, protected = [], 0
+    for file in found:
+        stem, kind = posixpath.splitext(file.name)
+        if kind.lower() in PROTECTED_TYPES:
+            protected += 1
+        elif kind.lower() in MUSIC_TYPES and not file.is_folder:
+            title, *rest = (details or {}).get(file.path, (stem,))
+            tracks.append(Track(file, title or stem, *rest))
+    tracks.sort(key=lambda t: (t.artist.casefold(), t.album.casefold(), t.disc, t.number, t.title.casefold()))
+    return Music(tracks, protected, details is not None)
+
+
+def _music_path(track: Track) -> Path:
+    """Artist/Album/03 Title.mp3, with each part short enough for Windows."""
+    kind = posixpath.splitext(track.file.name)[1]
+    number = f"{track.number:02} " if track.number else ""
+    if track.disc > 1 and number:
+        number = f"{track.disc}-{number}"
+    return Path(safe_name((track.artist or "Unknown artist")[:60]), safe_name((track.album or "Unknown album")[:60]),
+                safe_name((number + track.title)[:80].rstrip() + kind))
+
+
+async def copy_music(udid: str, tracks: list[Track], folder: Path, progress: Progress) -> CopyResult:
+    async with connect(udid) as lockdown, AfcService(lockdown) as afc:
+        return await _copy_many(afc, [(t.file, Path(folder) / _music_path(t)) for t in tracks], progress)
 
 
 # --- Apps and their documents ---------------------------------------------------------
@@ -373,7 +471,7 @@ async def download_documents(udid: str, bundle_id: str, items: list[RemoteFile],
                              progress: Progress) -> CopyResult:
     async def expand(item, target):
         if not item.is_folder:
-            return [(item, target)]
+            return [(item, target / safe_name(item.name))]
         inner = target / safe_name(item.name)
         inner.mkdir(parents=True, exist_ok=True)
         return [pair for child in await _list_folder(afc, item.path) for pair in await expand(child, inner)]

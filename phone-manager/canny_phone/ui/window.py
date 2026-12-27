@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (QHBoxLayout, QListWidget, QListWidgetItem, QMainW
 
 from .. import APP_NAME, device
 from .jobs import Jobs
-from .pages import AppsPage, BackupsPage, DataPage, OverviewPage, PhotosPage
+from .pages import AppsPage, BackupsPage, DataPage, MusicPage, OverviewPage, PhotosPage
 from .widgets import button, label
 
 POLL_MS = 3000
@@ -40,12 +40,13 @@ class MainWindow(QMainWindow):
         self.backups = BackupsPage(self)
         self.data = DataPage(self)
         self.photos = PhotosPage(self)
+        self.music = MusicPage(self)
         self.apps = AppsPage(self)
-        self.pages = [self.overview, self.backups, self.data, self.photos, self.apps]
+        self.pages = [self.overview, self.backups, self.data, self.photos, self.music, self.apps]
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
         for page, title in zip(self.pages, ("Overview", "Backups", "Messages && data", "Photos && videos",
-                                            "Apps && files")):
+                                            "Music", "Apps && files")):
             self.tabs.addTab(page, title)
         self.tabs.currentChanged.connect(lambda _: self.tabs.currentWidget().shown())
 

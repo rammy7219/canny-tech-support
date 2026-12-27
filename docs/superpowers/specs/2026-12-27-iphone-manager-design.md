@@ -16,6 +16,8 @@ Connected devices on the left, and these sections:
 - **Messages, contacts, call history, notes:** read from a backup, searchable,
   exportable to PDF or CSV.
 - **Photos and videos:** browse and copy to the computer, keeping originals.
+- **Music** (added at the owner's request): copy songs off the phone into artist and
+  album folders. Copy-protected Apple Music downloads are counted, not copied.
 - **Apps and files:** list and remove apps; copy documents in and out where an
   app allows it.
 

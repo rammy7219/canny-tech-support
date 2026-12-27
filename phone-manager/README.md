@@ -9,6 +9,7 @@ your computer: no accounts, no uploads.
 | Backups | Back up to any folder or drive, encrypted if you like; restore to a phone |
 | Messages & data | Read messages, contacts, calls and notes from a backup; search; save as PDF or CSV |
 | Photos & videos | Preview and copy originals to the computer |
+| Music | Copy songs to the computer, sorted into artist and album folders |
 | Apps & files | List and remove apps; copy documents in and out of apps that share them |
 
 ## Install
@@ -30,6 +31,8 @@ Actions tab (you need to be signed in to GitHub), and unzip it.
 - Call history is only in encrypted backups. That is Apple's rule.
 - Messages, contacts or notes that live only in iCloud may be missing from a backup, and photos
   kept only in iCloud can't be copied from the phone.
+- Music covers songs synced from a computer and iTunes Store purchases stored on the phone. Apple
+  Music subscription downloads are copy-protected and can't be copied.
 - Restoring can replace what is on the phone. Turn off Find My first, and don't restore a backup
   onto a phone with an older iOS version than the backup's.
 
@@ -41,8 +44,9 @@ Development used simulated phones. Try these with a spare phone before using a c
 2. Copy a few photos, including a HEIC, a video and a Live Photo, and open them.
 3. Make an encrypted backup. Open it and compare messages, contacts, calls and notes.
 4. Unplug during a photo copy, then run it again: it should pick up where it stopped.
-5. Copy a file into and out of an app such as VLC.
-6. Last, on a phone you can afford to wipe: restore a backup.
+5. Copy some music and play it on the computer.
+6. Copy a file into and out of an app such as VLC.
+7. Last, on a phone you can afford to wipe: restore a backup.
 
 ## Develop
 

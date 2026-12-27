@@ -509,6 +509,77 @@ class PhotosPage(Page):
                              self.window_.copied, title="The copy stopped early")
 
 
+class MusicPage(Page):
+    def __init__(self, window):
+        super().__init__(window)
+        self.loaded_for = None
+        self.table = Table([
+            ("Title", lambda t: t.title, None), ("Artist", lambda t: t.artist, None), ("Album", lambda t: t.album, None),
+            ("Length", lambda t: duration_text(t.seconds) if t.seconds else "", lambda t: t.seconds),
+            ("Size", lambda t: size_text(t.file.size), lambda t: t.file.size)], 0, (0, 200, 220, 70, 90))
+        self.table.selectionModel().selectionChanged.connect(lambda *_: self.refresh())
+        self.hint = label("", "hint")
+        self.search = QLineEdit(placeholderText="Search")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self.filter)
+        self.load_ = button("Refresh", self.load)
+        self.some = button("Copy selected…", lambda: self.copy(self.table.selected()))
+        self.all = button("Copy all…", lambda: self.copy(self.table.shown()), "primary")
+        self.box.addWidget(label("Music", "heading"))
+        self.box.addWidget(self.hint)
+        self.box.addWidget(self.search)
+        self.box.addWidget(self.table, 1)
+        self.row(self.load_, None, self.some, self.all)
+
+    def device_changed(self):
+        self.loaded_for = None
+        self.table.set_rows([])
+        self.hint.setText("" if self.device else "Connect a phone to see its music.")
+        self.refresh()
+
+    def filter(self, text):
+        self.table.refilter(text)
+        self.refresh()
+
+    def refresh(self):
+        self.load_.setEnabled(self.ready)
+        self.some.setEnabled(self.ready and bool(self.table.selected()))
+        self.all.setEnabled(self.ready and self.table.proxy.rowCount() > 0)
+        self.all.setText("Copy all shown…" if self.search.text().strip() else "Copy all…")
+        if not self.device:
+            self.hint.setText("Connect a phone to see its music.")
+
+    def shown(self):
+        if self.ready and self.loaded_for != self.device:
+            self.load()
+
+    def load(self):
+        phone = self.device
+
+        def done(music):
+            if self.device != phone:
+                return
+            self.loaded_for = phone
+            self.table.set_rows(music.tracks)
+            text = f"{len(music.tracks):,} songs that can be copied, {size_text(sum(t.file.size for t in music.tracks))}."
+            if music.protected:
+                text += f" {music.protected:,} more are copy-protected Apple Music downloads, which can't be."
+            text += " Songs that only stream aren't stored on the phone."
+            if music.tracks and not music.named:
+                text += " The phone's song titles couldn't be read, so file names are shown."
+            self.hint.setText(text)
+            self.refresh()
+        self.window_.run("Looking through music…", device.list_music(phone.udid, self.window_.progress), done,
+                         title="The music couldn't be listed")
+
+    def copy(self, tracks):
+        folder = QFileDialog.getExistingDirectory(self, "Copy music to", str(Path.home()))
+        if folder:
+            self.window_.run("Copying…", device.copy_music(self.device.udid, tracks, Path(folder),
+                                                           self.window_.progress),
+                             self.window_.copied, title="The copy stopped early")
+
+
 class AppsPage(Page):
     def __init__(self, window):
         super().__init__(window)

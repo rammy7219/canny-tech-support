@@ -1,5 +1,6 @@
 import asyncio
 import os
+import sqlite3
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -38,6 +39,8 @@ class FakeAfc:
         return {"st_size": 0, "st_mtime": WHEN, "st_ifmt": "S_IFDIR"}
 
     async def pull(self, src, dst, progress_bar=True):
+        if src not in self.files:
+            raise pmd.AfcFileNotFoundError("missing", 8, src)
         failure = self.broken.get(src) if self.broken else None
         Path(dst).write_bytes(self.files[src][:2] if failure else self.files[src])
         if isinstance(failure, BaseException):
@@ -132,6 +135,57 @@ def test_documents_in_and_out(phone, tmp_path):
     (tmp_path / "a.txt").write_bytes(b"new")
     run(device.upload_documents("u", "app", [tmp_path / "a.txt"], "/Documents", quiet))
     assert afc.files["/Documents/a.txt"] == b"a" and afc.files["/Documents/a (1).txt"] == b"new"
+
+
+def music_library(tmp_path):
+    path = tmp_path / "library"
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            CREATE TABLE item(item_pid INTEGER, item_artist_pid INTEGER, album_pid INTEGER, base_location_id INTEGER,
+                track_number INTEGER, disc_number INTEGER);
+            CREATE TABLE item_extra(item_pid INTEGER, title TEXT, location TEXT, total_time_ms REAL);
+            CREATE TABLE item_artist(item_artist_pid INTEGER, item_artist TEXT);
+            CREATE TABLE album(album_pid INTEGER, album TEXT);
+            CREATE TABLE base_location(base_location_id INTEGER, path TEXT);
+            INSERT INTO base_location VALUES(0, ''), (1, 'iTunes_Control/Music/F00');
+            INSERT INTO item_artist VALUES(5, 'AC/DC'); INSERT INTO album VALUES(6, 'Live: 1991');
+            INSERT INTO item VALUES(1, 5, 6, 1, 3, 1), (2, 5, 6, 0, 4, 1);
+            INSERT INTO item_extra VALUES(1, 'Who?', 'ABCD.mp3', 61000), (2, 'Cloud only', '', 1000);
+        """)
+    db.close()
+    data = path.read_bytes()
+    path.unlink()
+    return data
+
+
+SONGS = {"/iTunes_Control/Music/F00/ABCD.mp3": b"song", "/iTunes_Control/Music/F01/EFGH.m4a": b"unlisted",
+         "/iTunes_Control/Music/F01/LOCK.m4p": b"drm", "/iTunes_Control/Music/F01/FILM.m4v": b"film",
+         "/Purchases/123.m4a": b"bought"}
+
+
+def test_music_is_named_from_the_library(phone, tmp_path):
+    phone({**SONGS, device.MUSIC_LIBRARY: music_library(tmp_path)})
+    music = run(device.list_music("u", quiet))
+    assert (len(music.tracks), music.protected, music.named) == (3, 1, True)
+    song = next(t for t in music.tracks if t.title == "Who?")
+    assert (song.artist, song.album, song.seconds) == ("AC/DC", "Live: 1991", 61)
+    result = run(device.copy_music("u", music.tracks, tmp_path / "out", quiet))
+    assert (result.copied, result.failed) == (3, [])
+    assert (tmp_path / "out/AC_DC/Live_ 1991/03 Who_.mp3").read_bytes() == b"song"
+    assert (tmp_path / "out/Unknown artist/Unknown album/EFGH.m4a").read_bytes() == b"unlisted"
+    assert run(device.copy_music("u", music.tracks, tmp_path / "out", quiet)).already_there == 3
+
+
+@pytest.mark.parametrize("library", [{}, {device.MUSIC_LIBRARY: b"not a database" * 20}])
+def test_music_still_lists_without_a_library(phone, library):
+    phone({**SONGS, **library})
+    music = run(device.list_music("u", quiet))
+    assert not music.named and {t.title for t in music.tracks} == {"ABCD", "EFGH", "123"}
+
+
+def test_no_music(phone):
+    phone(PHOTOS)
+    assert run(device.list_music("u", quiet)).tracks == []
 
 
 def test_safe_name():

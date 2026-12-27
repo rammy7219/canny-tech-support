@@ -25,11 +25,12 @@ from pymobiledevice3.services.house_arrest import HouseArrestService
 from pymobiledevice3.services.installation_proxy import InstallationProxyService
 from pymobiledevice3.services.mobilebackup2 import Mobilebackup2Service
 
-from .backups import BackupError, backup_info, check_password
+from .backups import BackupError, backup_info, check_password, unfinished_marker
 
 PHOTO_TYPES = {".heic", ".heif", ".jpg", ".jpeg", ".png", ".gif", ".webp", ".dng", ".tif", ".tiff"}
 VIDEO_TYPES = {".mov", ".mp4", ".m4v"}
 PREVIEW_LIMIT = 40 * 1024 * 1024
+LOCKED = "Unlock it to connect"
 TRUST_TIMEOUT = 60
 Progress = Callable[[float, str], None]
 
@@ -127,7 +128,7 @@ async def list_devices(known: dict[str, Device] | None = None) -> list[Device]:
             try:
                 lockdown = await create_using_usbmux(serial=udid, autopair=False)
             except (pmd.PyMobileDevice3Exception, OSError):
-                devices.append(Device(udid, "iPhone or iPad", "Unlock it to connect"))
+                devices.append(Device(udid, "iPhone or iPad", LOCKED))
                 continue
             try:
                 values = lockdown.all_values
@@ -192,11 +193,17 @@ async def make_backup(udid: str, folder: Path, new_password: str, progress: Prog
             async with Mobilebackup2Service(lockdown) as service:
                 await service.change_password(folder, new=new_password)
         progress(0, "Backing up: enter the passcode on the phone if it asks")
+        path = folder / lockdown.udid
+        marker = unfinished_marker(path)
+
+        def moving(percent):  # first called once the phone starts sending, so a refusal spares an older backup
+            marker.touch()
+            progress(percent, "Backing up")
+
         async with Mobilebackup2Service(lockdown) as service:
             # full=False updates an earlier backup in place, as iTunes does; a first backup is always full
-            await service.backup(full=False, backup_directory=folder,
-                                 progress_callback=lambda percent: progress(percent, "Backing up"))
-        path = folder / lockdown.udid
+            await service.backup(full=False, backup_directory=folder, progress_callback=moving)
+    marker.unlink(missing_ok=True)
     if not backup_info(path).complete:
         raise BackupError("The phone stopped before the backup was complete. Keep it unlocked and try again.")
     return path

@@ -93,6 +93,14 @@ def _plist(path: Path) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def unfinished_marker(path: Path) -> Path:
+    """Exists beside a backup while it is being written.
+
+    The device library marks a backup "finished" before it starts, so that alone can't be trusted.
+    """
+    return path.with_name(path.name + ".unfinished")
+
+
 def backup_info(path: Path) -> BackupInfo:
     info, manifest, status = (_plist(path / f"{n}.plist") for n in ("Info", "Manifest", "Status"))
     when = info.get("Last Backup Date")
@@ -108,7 +116,8 @@ def backup_info(path: Path) -> BackupInfo:
         ios_version=info.get("Product Version") or "",
         date=when,
         encrypted=bool(manifest.get("IsEncrypted")),
-        complete=bool(manifest) and (path / "Manifest.db").is_file() and status.get("SnapshotState") == "finished",
+        complete=bool(manifest) and (path / "Manifest.db").is_file() and status.get("SnapshotState") == "finished"
+        and not unfinished_marker(path).exists(),
     )
 
 

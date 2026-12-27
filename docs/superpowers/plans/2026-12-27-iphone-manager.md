@@ -24,8 +24,8 @@
 5. Hostile text in messages (HTML, spreadsheet formulas): shown literally in PDF and CSV.
 
 ## Tasks (each: failing tests, code, passing tests, commit)
-- [ ] **1. Backup reading.** `backups.py`: `list_backups(folder) -> list[BackupInfo]`, `read_backup(path, password=None) -> BackupData`, `WrongPassword`, `BackupError`. `decoders.py`: `attributed_body_text(blob)`, `note_text(gz_blob)`. Tests use generated plain and encrypted backups.
-- [ ] **2. Export.** `export.py`: `write_csv(path, headers, rows)`, `write_pdf(path, title, headers, rows)`.
-- [ ] **3. Device access.** `device.py`: `list_devices`, `overview`, `make_backup`, `restore_backup`, `list_photos`, `copy_photos`, `photo_preview`, `list_apps`, `remove_app`, `list_documents`, `download_documents`, `upload_documents`, `friendly_error`. Tests use fake services.
-- [ ] **4. Window.** `ui/`: device list plus Overview, Backups, Messages & data, Photos, Apps & files. Offscreen tests and screenshots.
-- [ ] **5. Packaging.** PyInstaller build for Windows, Apple silicon and Intel Macs in GitHub Actions; README with a real-device checklist.
+- [x] **1. Backup reading.** `backups.py`: `list_backups(folder) -> list[BackupInfo]`, `read_backup(path, password=None) -> BackupData`, `WrongPassword`, `BackupError`. `decoders.py`: `attributed_body_text(blob)`, `note_text(gz_blob)`. Tests use generated plain and encrypted backups.
+- [x] **2. Export.** `export.py`: `write_csv(path, headers, rows)`, `write_pdf(path, title, headers, rows)`.
+- [x] **3. Device access.** `device.py`: `list_devices`, `overview`, `make_backup`, `restore_backup`, `list_photos`, `copy_photos`, `photo_preview`, `list_apps`, `remove_app`, `list_documents`, `download_documents`, `upload_documents`, `friendly_error`. Tests use fake services.
+- [x] **4. Window.** `ui/`: device list plus Overview, Backups, Messages & data, Photos, Apps & files. Offscreen tests and screenshots.
+- [x] **5. Packaging.** PyInstaller build for Windows, Apple silicon and Intel Macs in GitHub Actions; README with a real-device checklist.

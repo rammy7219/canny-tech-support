@@ -8,7 +8,7 @@ import pytest
 from pymobiledevice3 import exceptions as pmd
 
 from canny_phone import device
-from canny_phone.backups import BackupError, WrongPassword
+from canny_phone.backups import BackupError, WrongPassword, backup_info
 from tests.make_backup import make_backup
 
 WHEN = datetime(2024, 5, 6, 7, 8, 9)
@@ -218,3 +218,24 @@ def test_errors_are_readable():
     assert "Unlock" in device.friendly_error(pmd.PasswordRequiredError())
     assert "cable" in device.friendly_error(pmd.ConnectionTerminatedError())
     assert device.friendly_error(ValueError()) == "ValueError"
+
+
+def test_interrupted_update_marks_older_backup_unfinished(backups, tmp_path, monkeypatch):
+    path = make_backup(tmp_path, "UDID")  # its own files still say "finished"
+
+    async def cut_off(self, full, backup_directory, progress_callback):
+        if begun:
+            progress_callback(10.0)
+        raise pmd.ConnectionTerminatedError()
+
+    async def works(self, full, backup_directory, progress_callback):
+        progress_callback(100.0)
+
+    monkeypatch.setattr(FakeBackupService, "backup", cut_off)
+    for begun in (False, True):  # refused before anything was sent, then cut off part way
+        with pytest.raises(pmd.ConnectionTerminatedError):
+            run(device.make_backup("u", tmp_path, "", quiet))
+        assert backup_info(path).complete is not begun
+    monkeypatch.setattr(FakeBackupService, "backup", works)
+    run(device.make_backup("u", tmp_path, "", quiet))
+    assert backup_info(path).complete

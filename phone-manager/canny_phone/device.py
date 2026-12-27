@@ -1,0 +1,400 @@
+"""Everything that talks to a connected iPhone or iPad.
+
+All functions are coroutines that open their own connection, so unplugging a phone
+only ever breaks the job in hand.
+"""
+
+import asyncio
+import os
+import posixpath
+import re
+import sys
+from collections.abc import Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+from pymobiledevice3 import exceptions as pmd
+from pymobiledevice3 import usbmux
+from pymobiledevice3.irecv_devices import IRECV_DEVICES
+from pymobiledevice3.lockdown import create_using_usbmux
+from pymobiledevice3.services.afc import AfcService
+from pymobiledevice3.services.diagnostics import DiagnosticsService
+from pymobiledevice3.services.house_arrest import HouseArrestService
+from pymobiledevice3.services.installation_proxy import InstallationProxyService
+from pymobiledevice3.services.mobilebackup2 import Mobilebackup2Service
+
+from .backups import BackupError, backup_info, check_password
+
+PHOTO_TYPES = {".heic", ".heif", ".jpg", ".jpeg", ".png", ".gif", ".webp", ".dng", ".tif", ".tiff"}
+VIDEO_TYPES = {".mov", ".mp4", ".m4v"}
+PREVIEW_LIMIT = 40 * 1024 * 1024
+TRUST_TIMEOUT = 60
+Progress = Callable[[float, str], None]
+
+
+@dataclass(frozen=True)
+class Device:
+    udid: str
+    name: str
+    model: str
+
+
+@dataclass
+class Overview:
+    name: str
+    model: str
+    ios_version: str
+    serial: str
+    phone_number: str
+    total_bytes: int | None
+    free_bytes: int | None
+    battery_level: int | None
+    battery_health: int | None  # percent of the capacity it was made with
+    battery_cycles: int | None
+    encrypts_backups: bool
+
+
+@dataclass(frozen=True)
+class RemoteFile:
+    path: str
+    size: int
+    date: datetime
+    is_folder: bool = False
+
+    @property
+    def name(self) -> str:
+        return posixpath.basename(self.path)
+
+
+@dataclass(frozen=True)
+class App:
+    bundle_id: str
+    name: str
+    version: str
+    size: int
+    shares_files: bool
+
+
+@dataclass
+class CopyResult:
+    copied: int = 0
+    already_there: int = 0
+    failed: list[str] = field(default_factory=list)
+
+
+def model_name(product_type: str) -> str:
+    return next((d.display_name for d in IRECV_DEVICES if d.product_type == product_type), product_type)
+
+
+def friendly_error(error: BaseException) -> str:
+    if isinstance(error, pmd.ConnectionFailedToUsbmuxdError):
+        if sys.platform == "win32":
+            return "Windows can't see iPhones yet. Install Apple Devices from the Microsoft Store, then try again."
+        return "The Apple device service isn't answering. Restart the computer and try again."
+    if isinstance(error, pmd.PasswordRequiredError):
+        return "Unlock the phone with its passcode, then try again."
+    if isinstance(error, pmd.UserDeniedPairingError):
+        return "Don't Trust was chosen on the phone. Unplug it, plug it back in and tap Trust."
+    if isinstance(error, (pmd.PairingDialogResponsePendingError, pmd.NotPairedError, pmd.FatalPairingError)):
+        return "Unlock the phone, tap Trust on its screen, then try again."
+    if isinstance(error, pmd.NotEnoughDiskSpaceError):
+        return f"There isn't enough free space to finish. {error}"
+    if isinstance(error, (pmd.ConnectionTerminatedError, pmd.ConnectionFailedError, pmd.NoDeviceConnectedError,
+                          pmd.DeviceNotFoundError, pmd.BadDevError, ConnectionError, asyncio.IncompleteReadError)):
+        return "The phone was disconnected. Check the cable, keep it unlocked and try again."
+    if isinstance(error, PermissionError) and not isinstance(error, pmd.AfcException):
+        return f"The computer refused access to {error.filename or 'that folder'}. Choose another folder."
+    return str(error) or type(error).__name__
+
+
+@asynccontextmanager
+async def connect(udid: str):
+    lockdown = await create_using_usbmux(serial=udid, autopair=True, pair_timeout=TRUST_TIMEOUT)
+    try:
+        yield lockdown
+    finally:
+        await lockdown.close()
+
+
+async def list_devices(known: dict[str, Device] | None = None) -> list[Device]:
+    """Connected devices. `known` spares asking a phone its name on every poll."""
+    known = known or {}
+    devices = []
+    for udid in dict.fromkeys(d.serial for d in await usbmux.list_devices()):
+        if udid not in known:
+            try:
+                lockdown = await create_using_usbmux(serial=udid, autopair=False)
+            except (pmd.PyMobileDevice3Exception, OSError):
+                devices.append(Device(udid, "iPhone or iPad", "Unlock it to connect"))
+                continue
+            try:
+                values = lockdown.all_values
+                devices.append(Device(udid, values.get("DeviceName") or "iPhone or iPad",
+                                      model_name(values.get("ProductType") or "")))
+            finally:
+                await lockdown.close()
+        else:
+            devices.append(known[udid])
+    return devices
+
+
+def battery_health(info: dict) -> int | None:
+    nested = info.get("BatteryData") or {}
+
+    def lookup(key):
+        return info.get(key) or nested.get(key)
+
+    designed = lookup("DesignCapacity")
+    # MaxCapacity is not used: phones report it as a flat 100
+    now = lookup("NominalChargeCapacity") or lookup("AppleRawMaxCapacity") or lookup("FullChargeCapacity")
+    return min(100, round(100 * now / designed)) if now and designed else None
+
+
+async def overview(udid: str) -> Overview:
+    async with connect(udid) as lockdown:
+        values = lockdown.all_values
+        try:
+            disk = await lockdown.get_value("com.apple.disk_usage") or {}
+        except pmd.PyMobileDevice3Exception:
+            disk = {}
+        try:
+            async with DiagnosticsService(lockdown) as diagnostics:
+                battery = await diagnostics.get_battery() or {}
+        except pmd.PyMobileDevice3Exception:
+            battery = {}
+        return Overview(
+            name=values.get("DeviceName") or "",
+            model=model_name(values.get("ProductType") or ""),
+            ios_version=values.get("ProductVersion") or "",
+            serial=values.get("SerialNumber") or "",
+            phone_number=values.get("PhoneNumber") or "",
+            total_bytes=disk.get("TotalDiskCapacity"),
+            free_bytes=disk.get("TotalDataAvailable"),
+            battery_level=battery.get("CurrentCapacity"),
+            battery_health=battery_health(battery),
+            battery_cycles=battery.get("CycleCount"),
+            encrypts_backups=await Mobilebackup2Service(lockdown).get_will_encrypt(),
+        )
+
+
+# --- Backup and restore ---------------------------------------------------------------
+
+async def make_backup(udid: str, folder: Path, new_password: str, progress: Progress) -> Path:
+    """Backs up into folder/<udid>. `new_password` turns on encryption if the phone doesn't use it yet."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    async with connect(udid) as lockdown:
+        # Mobilebackup2Service gets a fresh instance per command: a device link ends its connection
+        if new_password and not await Mobilebackup2Service(lockdown).get_will_encrypt():
+            progress(0, "Turning on encryption: enter the passcode on the phone if it asks")
+            async with Mobilebackup2Service(lockdown) as service:
+                await service.change_password(folder, new=new_password)
+        progress(0, "Backing up: enter the passcode on the phone if it asks")
+        async with Mobilebackup2Service(lockdown) as service:
+            # full=False updates an earlier backup in place, as iTunes does; a first backup is always full
+            await service.backup(full=False, backup_directory=folder,
+                                 progress_callback=lambda percent: progress(percent, "Backing up"))
+        path = folder / lockdown.udid
+    if not backup_info(path).complete:
+        raise BackupError("The phone stopped before the backup was complete. Keep it unlocked and try again.")
+    return path
+
+
+async def restore_backup(udid: str, backup: Path, password: str, progress: Progress) -> None:
+    backup = Path(backup)
+    info = backup_info(backup)
+    if not info.complete:
+        raise BackupError("This backup is unfinished or damaged, so it can't be restored.")
+    # Checked here first: the device library ignores a missing password without an error
+    await asyncio.to_thread(check_password, backup, password)
+    async with connect(udid) as lockdown:
+        progress(0, "Restoring: keep the phone connected")
+        async with Mobilebackup2Service(lockdown) as service:
+            await service.restore(
+                backup_directory=backup.parent, source=backup.name, password=password, system=True,
+                settings=False,  # this flag keeps the phone's current settings; we want the backup's
+                progress_callback=lambda percent: progress(percent, "Restoring: keep the phone connected"))
+
+
+# --- Copying files off the phone ------------------------------------------------------
+
+def safe_name(name: str) -> str:
+    """A name the phone gave us, made fit for Windows and Mac and unable to leave its folder."""
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).rstrip(". ")
+    if re.fullmatch(r"(?i)(con|prn|aux|nul|com\d|lpt\d)(\..*)?", name):
+        name = "_" + name
+    return name or "_"
+
+
+def _same_file(local: Path, remote: RemoteFile) -> bool:
+    try:
+        stat = local.stat()
+    except OSError:
+        return False
+    return stat.st_size == remote.size and abs(stat.st_mtime - remote.date.timestamp()) < 3
+
+
+async def _copy_file(afc, remote: RemoteFile, folder: Path, result: CopyResult) -> None:
+    """Copies without overwriting, and without leaving a partial file under the real name."""
+    target = folder / safe_name(remote.name)
+    candidate, number = target, 1
+    while candidate.exists():
+        if _same_file(candidate, remote):
+            result.already_there += 1
+            return
+        candidate = target.with_name(f"{target.stem} ({number}){target.suffix}")
+        number += 1
+    part = candidate.with_name(candidate.name + ".part")
+    try:
+        await afc.pull(remote.path, str(part), progress_bar=False)
+        if part.stat().st_size != remote.size:
+            raise OSError("the copy came out the wrong size")
+        os.replace(part, candidate)
+        result.copied += 1
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def _is_fatal(error: Exception) -> bool:
+    """Whether carrying on with the next file is pointless."""
+    if isinstance(error, (pmd.ConnectionTerminatedError, ConnectionError, asyncio.IncompleteReadError)):
+        return True
+    return isinstance(error, OSError) and not isinstance(error, pmd.AfcException) and error.errno == 28  # disk full
+
+
+async def _copy_many(afc, files: list[tuple[RemoteFile, Path]], progress: Progress) -> CopyResult:
+    result = CopyResult()
+    total = sum(f.size for f, _ in files) or 1
+    done = 0
+    for index, (remote, folder) in enumerate(files, 1):
+        progress(100 * done / total, f"Copying {index} of {len(files)}: {remote.name}")
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            await _copy_file(afc, remote, folder, result)
+        except Exception as error:
+            if _is_fatal(error):
+                raise
+            result.failed.append(f"{remote.name}: {friendly_error(error)}")
+        done += remote.size
+    progress(100, "Finished")
+    return result
+
+
+async def _list_folder(afc, folder: str) -> list[RemoteFile]:
+    gate = asyncio.Semaphore(16)
+
+    async def describe(name):
+        path = posixpath.join(folder, name)
+        async with gate:
+            try:
+                stat = await afc.stat(path)
+            except pmd.AfcException:  # vanished or off limits since it was listed
+                return None
+        return RemoteFile(path, stat["st_size"], stat["st_mtime"], stat["st_ifmt"] == "S_IFDIR")
+
+    found = await asyncio.gather(*(describe(n) for n in await afc.listdir(folder)))
+    return [f for f in found if f]
+
+
+# --- Photos ---------------------------------------------------------------------------
+
+async def list_photos(udid: str, progress: Progress) -> list[RemoteFile]:
+    photos = []
+    async with connect(udid) as lockdown, AfcService(lockdown) as afc:
+        folders = [f for f in await _list_folder(afc, "/DCIM") if f.is_folder]
+        for index, folder in enumerate(folders):
+            progress(100 * index / len(folders), f"Looking through photos ({len(photos)} found)")
+            photos += [f for f in await _list_folder(afc, folder.path)
+                       if posixpath.splitext(f.name)[1].lower() in PHOTO_TYPES | VIDEO_TYPES]
+    return sorted(photos, key=lambda f: f.date, reverse=True)
+
+
+async def copy_photos(udid: str, photos: list[RemoteFile], folder: Path, progress: Progress) -> CopyResult:
+    async with connect(udid) as lockdown, AfcService(lockdown) as afc:
+        return await _copy_many(afc, [(p, Path(folder)) for p in photos], progress)
+
+
+async def photo_preview(udid: str, photo: RemoteFile) -> bytes | None:
+    """The phone's own thumbnail, else the picture itself; None if neither can be shown."""
+    async with connect(udid) as lockdown, AfcService(lockdown) as afc:
+        folder = f"/PhotoData/Thumbnails/V2{photo.path}"
+        try:
+            thumbs = [t for t in await _list_folder(afc, folder) if t.name.lower().endswith(".jpg")]
+            if thumbs:
+                return await afc.get_file_contents(max(thumbs, key=lambda t: t.size).path)
+        except pmd.AfcException:
+            pass
+        if posixpath.splitext(photo.name)[1].lower() in PHOTO_TYPES and photo.size <= PREVIEW_LIMIT:
+            return await afc.get_file_contents(photo.path)
+    return None
+
+
+# --- Apps and their documents ---------------------------------------------------------
+
+async def list_apps(udid: str) -> list[App]:
+    async with connect(udid) as lockdown, InstallationProxyService(lockdown) as service:
+        found = await service.get_apps(application_type="User", calculate_sizes=True)
+    apps = [App(bundle_id, info.get("CFBundleDisplayName") or info.get("CFBundleName") or bundle_id,
+                str(info.get("CFBundleShortVersionString") or ""),
+                (info.get("StaticDiskUsage") or 0) + (info.get("DynamicDiskUsage") or 0),
+                bool(info.get("UIFileSharingEnabled")))
+            for bundle_id, info in found.items()]
+    return sorted(apps, key=lambda a: a.name.casefold())
+
+
+async def remove_app(udid: str, bundle_id: str) -> None:
+    async with connect(udid) as lockdown, InstallationProxyService(lockdown) as service:
+        await service.uninstall(bundle_id)
+
+
+@asynccontextmanager
+async def _documents(udid: str, bundle_id: str):
+    async with connect(udid) as lockdown:
+        async with await HouseArrestService.create(lockdown, bundle_id, documents_only=True) as afc:
+            yield afc
+
+
+async def list_documents(udid: str, bundle_id: str, folder: str = "/Documents") -> list[RemoteFile]:
+    async with _documents(udid, bundle_id) as afc:
+        found = await _list_folder(afc, folder)
+    return sorted(found, key=lambda f: (not f.is_folder, f.name.casefold()))
+
+
+async def download_documents(udid: str, bundle_id: str, items: list[RemoteFile], folder: Path,
+                             progress: Progress) -> CopyResult:
+    async def expand(item, target):
+        if not item.is_folder:
+            return [(item, target)]
+        inner = target / safe_name(item.name)
+        inner.mkdir(parents=True, exist_ok=True)
+        return [pair for child in await _list_folder(afc, item.path) for pair in await expand(child, inner)]
+
+    async with _documents(udid, bundle_id) as afc:
+        files = [pair for item in items for pair in await expand(item, Path(folder))]
+        return await _copy_many(afc, files, progress)
+
+
+async def upload_documents(udid: str, bundle_id: str, files: list[Path], folder: str,
+                           progress: Progress) -> CopyResult:
+    result = CopyResult()
+    async with _documents(udid, bundle_id) as afc:
+        taken = set(await afc.listdir(folder))
+        for index, file in enumerate(map(Path, files)):
+            progress(100 * index / len(files), f"Copying {index + 1} of {len(files)}: {file.name}")
+            name, number = file.name, 1
+            while name in taken:
+                name = f"{file.stem} ({number}){file.suffix}"
+                number += 1
+            remote = posixpath.join(folder, name)
+            try:
+                await afc.push(str(file), remote, progress_bar=False)
+                taken.add(name)
+                result.copied += 1
+            except Exception as error:
+                if _is_fatal(error):
+                    raise
+                result.failed.append(f"{file.name}: {friendly_error(error)}")
+    progress(100, "Finished")
+    return result

@@ -253,6 +253,13 @@ class _Source:
         shutil.copyfile(backup_file_path(str(self.path), row[0]), target)
 
 
+def check_password(path: Path, password: str | None) -> None:
+    """Raises WrongPassword unless `password` opens the backup (or it isn't encrypted)."""
+    source = _Source(Path(path), backup_info(Path(path)).encrypted, password)
+    del source
+    gc.collect()
+
+
 def read_backup(path: Path, password: str | None = None) -> BackupData:
     path = Path(path)
     info = backup_info(path)

@@ -1,0 +1,54 @@
+name: Phone Manager
+
+on:
+  push:
+    paths: ["phone-manager/**", ".github/workflows/phone-manager.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: Windows }
+          - { os: macos-latest, name: Mac-Apple-silicon }
+          - { os: macos-15-intel, name: Mac-Intel }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: phone-manager
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: phone-manager/pyproject.toml
+      - run: python -m pip install ".[dev]"
+      - run: python -m pytest -q
+      - run: python build_app.py
+      - name: Check the packaged app starts and closes
+        timeout-minutes: 3
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            "dist/Canny Phone Manager/Canny Phone Manager.exe" --self-test
+          else
+            "dist/Canny Phone Manager.app/Contents/MacOS/Canny Phone Manager" --self-test
+          fi
+      - name: Zip
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            powershell -Command "Compress-Archive -Path 'dist/Canny Phone Manager' -DestinationPath 'Canny-Phone-Manager-${{ matrix.name }}.zip'"
+          else
+            ditto -c -k --keepParent "dist/Canny Phone Manager.app" "Canny-Phone-Manager-${{ matrix.name }}.zip"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Canny-Phone-Manager-${{ matrix.name }}
+          path: phone-manager/Canny-Phone-Manager-${{ matrix.name }}.zip

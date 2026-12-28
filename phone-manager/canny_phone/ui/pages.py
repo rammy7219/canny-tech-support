@@ -8,13 +8,16 @@ from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QFileDialog, QFormLayout, QHBoxLayout, QInputDialog,
-                               QLineEdit, QListWidget, QPlainTextEdit, QProgressBar, QSplitter, QTabWidget,
+                               QLineEdit, QListWidget, QMenu, QPlainTextEdit, QPushButton, QProgressBar, QSplitter, QTabWidget,
                                QVBoxLayout, QWidget)
 
 from .. import device
 from ..backups import BackupData, WrongPassword, list_backups, read_backup
 from ..export import write_csv, write_pdf
 from .widgets import Table, button, date_text, duration_text, label, size_text
+
+
+VLC = "org.videolan.vlc-ios"
 
 
 def stamp(row):
@@ -523,13 +526,18 @@ class MusicPage(Page):
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self.filter)
         self.load_ = button("Refresh", self.load)
-        self.some = button("Copy selected…", lambda: self.copy(self.table.selected()))
-        self.all = button("Copy all…", lambda: self.copy(self.table.shown()), "primary")
+        self.some = button("Copy selected to computer…", lambda: self.copy(self.table.selected()))
+        self.all = button("Copy all to computer…", lambda: self.copy(self.table.shown()), "primary")
+        self.add = QPushButton("Add music to phone")
+        menu = QMenu(self.add)
+        menu.addAction("Songs…", self.add_songs)
+        menu.addAction("A folder of songs…", self.add_folder)
+        self.add.setMenu(menu)
         self.box.addWidget(label("Music", "heading"))
         self.box.addWidget(self.hint)
         self.box.addWidget(self.search)
         self.box.addWidget(self.table, 1)
-        self.row(self.load_, None, self.some, self.all)
+        self.row(self.load_, self.add, None, self.some, self.all)
 
     def device_changed(self):
         self.loaded_for = None
@@ -543,9 +551,10 @@ class MusicPage(Page):
 
     def refresh(self):
         self.load_.setEnabled(self.ready)
+        self.add.setEnabled(self.ready)
         self.some.setEnabled(self.ready and bool(self.table.selected()))
         self.all.setEnabled(self.ready and self.table.proxy.rowCount() > 0)
-        self.all.setText("Copy all shown…" if self.search.text().strip() else "Copy all…")
+        self.all.setText("Copy all shown to computer…" if self.search.text().strip() else "Copy all to computer…")
         if not self.device:
             self.hint.setText("Connect a phone to see its music.")
 
@@ -578,6 +587,51 @@ class MusicPage(Page):
             self.window_.run("Copying…", device.copy_music(self.device.udid, tracks, Path(folder),
                                                            self.window_.progress),
                              self.window_.copied, title="The copy stopped early")
+
+    def add_songs(self):
+        kinds = " ".join(f"*{kind}" for kind in sorted(device.PLAYER_TYPES))
+        files, _ = QFileDialog.getOpenFileNames(self, "Choose songs", str(Path.home()), f"Music ({kinds})")
+        self.add_music([Path(f) for f in files])
+
+    def add_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Choose a folder of songs", str(Path.home()))
+        self.add_music([Path(folder)] if folder else [])
+
+    def add_music(self, paths):
+        phone = self.device
+        if paths and phone:
+            self.window_.run("Looking for apps that can take music…", device.list_apps(phone.udid),
+                             lambda apps: self.choose_player(phone, paths, apps),
+                             title="The phone's apps couldn't be listed")
+
+    def choose_player(self, phone, paths, apps):
+        if self.device != phone:
+            return
+        last = self.window_.settings.value("music_app")
+        players = sorted((a for a in apps if a.shares_files),
+                         key=lambda a: (a.bundle_id != last, a.bundle_id != VLC, a.name.casefold()))
+        if not players:
+            self.window_.tell("Install a player app first", "Apple's Music app only takes songs from Apple's own "
+                              "software. Install VLC from the App Store on the phone, then try again.")
+            return
+        names = [f"{a.name} ({a.bundle_id})" if [b.name for b in players].count(a.name) > 1 else a.name
+                 for a in players]
+        name, ok = QInputDialog.getItem(
+            self, "Add music", "Songs will play in the app you choose, not in Apple's Music app.\n"
+            "Pick one that plays music, such as VLC:", names, 0, False)
+        if not ok:
+            return
+        app = players[names.index(name)]
+        self.window_.settings.setValue("music_app", app.bundle_id)
+
+        def done(result):
+            if result == device.CopyResult():
+                self.window_.tell("No songs found", "There were no music files there that a player app can use. "
+                                  "Copy-protected Apple Music files are left out.")
+            else:
+                self.window_.copied(result, f"Open {app.name} on the phone to play them.")
+        self.window_.run("Copying…", device.add_music(phone.udid, app.bundle_id, paths, self.window_.progress), done,
+                         title="The copy stopped early")
 
 
 class AppsPage(Page):

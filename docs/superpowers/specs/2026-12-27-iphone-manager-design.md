@@ -18,6 +18,8 @@ Connected devices on the left, and these sections:
 - **Photos and videos:** browse and copy to the computer, keeping originals.
 - **Music** (added at the owner's request): copy songs off the phone into artist and
   album folders. Copy-protected Apple Music downloads are counted, not copied.
+  Songs can also be added to a player app that shares its files, such as VLC, but not to
+  Apple's Music app: its sync system is private and a mistake could damage a library.
 - **Apps and files:** list and remove apps; copy documents in and out where an
   app allows it.
 

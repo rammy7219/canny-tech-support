@@ -11,8 +11,9 @@ import re
 import sqlite3
 import sys
 import tempfile
+import unicodedata
 from collections.abc import Callable
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -32,6 +33,7 @@ from .backups import BackupError, backup_info, check_password, unfinished_marker
 PHOTO_TYPES = {".heic", ".heif", ".jpg", ".jpeg", ".png", ".gif", ".webp", ".dng", ".tif", ".tiff"}
 VIDEO_TYPES = {".mov", ".mp4", ".m4v"}
 MUSIC_TYPES = {".mp3", ".m4a", ".aac", ".wav", ".aif", ".aiff", ".alac", ".flac", ".m4b"}
+PLAYER_TYPES = MUSIC_TYPES | {".ogg", ".opus", ".wma"}  # what apps such as VLC can also play
 PROTECTED_TYPES = {".m4p", ".movpkg"}  # Apple Music downloads: only playable by the phone they are on
 MUSIC_FOLDER = "/iTunes_Control/Music"
 PURCHASES_FOLDER = "/Purchases"
@@ -483,23 +485,82 @@ async def download_documents(udid: str, bundle_id: str, items: list[RemoteFile],
 
 async def upload_documents(udid: str, bundle_id: str, files: list[Path], folder: str,
                            progress: Progress) -> CopyResult:
-    result = CopyResult()
     async with _documents(udid, bundle_id) as afc:
-        taken = set(await afc.listdir(folder))
-        for index, file in enumerate(map(Path, files)):
-            progress(100 * index / len(files), f"Copying {index + 1} of {len(files)}: {file.name}")
-            name, number = file.name, 1
-            while name in taken:
+        return await _send_many(afc, [(Path(f), folder) for f in files], progress, skip_same=False)
+
+
+def find_music(paths: list[Path]) -> list[tuple[Path, str]]:
+    """Playable files among `paths`, each with its folder on the phone. Folders keep their layout."""
+    found = []
+    for path in map(Path, paths):
+        inside = sorted(p for p in path.rglob("*") if p.is_file()) if path.is_dir() else [path]
+        for file in inside:
+            if file.suffix.lower() in PLAYER_TYPES and not file.name.startswith("."):
+                parts = file.parent.relative_to(path.parent).parts if path.is_dir() else ()
+                found.append((file, posixpath.join("/Documents", *parts)))
+    return found
+
+
+async def add_music(udid: str, bundle_id: str, paths: list[Path], progress: Progress) -> CopyResult:
+    """Copies songs into a player app's documents."""
+    songs = await asyncio.to_thread(find_music, paths)
+    async with _documents(udid, bundle_id) as afc:
+        return await _send_many(afc, songs, progress, skip_same=True)
+
+
+async def _send_many(afc, files: list[tuple[Path, str]], progress: Progress, skip_same: bool) -> CopyResult:
+    """Copies onto the phone without overwriting. `skip_same` passes over files with the same name and size."""
+    result = CopyResult()
+    sizes = [file.stat().st_size for file, _ in files]
+    total, done = sum(sizes) or 1, 0
+    with suppress(pmd.AfcException, KeyError, ValueError):  # some phones don't say; the copy then finds out
+        free = int((await afc.get_device_info())["FSFreeBytes"])
+        if free < total:
+            raise pmd.NotEnoughDiskSpaceError(f"The phone has {free / 1e9:.1f} GB free and these files need "
+                                              f"{total / 1e9:.1f} GB.")
+    taken: dict[str, dict[str, int]] = {}  # folder -> name -> size
+    for index, ((file, folder), size) in enumerate(zip(files, sizes), 1):
+        progress(100 * done / total, f"Copying {index} of {len(files)}: {file.name}")
+        done += size
+        try:
+            if folder not in taken:
+                if folder != "/Documents":
+                    await afc.makedirs(folder)
+                taken[folder] = {_same_text(f.name): f.size for f in await _list_folder(afc, folder)}
+            names = taken[folder]
+            name, number, present = file.name, 1, False
+            while _same_text(name) in names:
+                present = skip_same and names[_same_text(name)] == size
+                if present:
+                    break
                 name = f"{file.stem} ({number}){file.suffix}"
                 number += 1
-            remote = posixpath.join(folder, name)
-            try:
-                await afc.push(str(file), remote, progress_bar=False)
-                taken.add(name)
-                result.copied += 1
-            except Exception as error:
-                if _is_fatal(error):
-                    raise
-                result.failed.append(f"{file.name}: {friendly_error(error)}")
+            if present:
+                result.already_there += 1
+                continue
+            await _send_file(afc, file, posixpath.join(folder, name))
+            names[_same_text(name)] = size
+            result.copied += 1
+        except Exception as error:
+            if _is_fatal(error):
+                raise
+            result.failed.append(f"{file.name}: {friendly_error(error)}")
     progress(100, "Finished")
     return result
+
+
+def _same_text(name: str) -> str:
+    """Macs and phones may store the same accented name differently."""
+    return unicodedata.normalize("NFC", name)
+
+
+async def _send_file(afc, file: Path, remote: str) -> None:
+    """Uses a temporary name until complete, so an interrupted copy never looks like a real file."""
+    part = remote + ".part"
+    try:
+        await afc.push(str(file), part, progress_bar=False)
+        await afc.rename(part, remote)
+    except BaseException:
+        with suppress(Exception):
+            await asyncio.wait_for(afc.rm_single(part, force=True), 3)
+        raise

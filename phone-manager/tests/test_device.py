@@ -20,6 +20,7 @@ class FakeAfc:
 
     def __init__(self, files, broken=()):
         self.files, self.broken = dict(files), broken
+        self.folders, self.free = {"/Documents"}, 10**9
 
     async def __aenter__(self):
         return self
@@ -29,7 +30,7 @@ class FakeAfc:
 
     async def listdir(self, folder):
         inside = {p[len(folder):].strip("/").split("/")[0] for p in self.files if p.startswith(folder.rstrip("/") + "/")}
-        if not inside:
+        if not inside and folder not in self.folders:
             raise pmd.AfcFileNotFoundError("missing", 8, folder)
         return sorted(inside)
 
@@ -48,7 +49,23 @@ class FakeAfc:
         os.utime(dst, (WHEN.timestamp(), WHEN.timestamp()))
 
     async def push(self, src, dst, progress_bar=True):
-        self.files[dst] = Path(src).read_bytes()
+        failure = self.broken.get(Path(src).name) if self.broken else None
+        self.files[dst] = Path(src).read_bytes()[:1 if failure else None]
+        if failure:
+            raise failure
+
+    async def rename(self, src, dst):
+        assert dst not in self.files
+        self.files[dst] = self.files.pop(src)
+
+    async def rm_single(self, path, force=False):
+        self.files.pop(path, None)
+
+    async def makedirs(self, folder):
+        self.folders.add(folder)
+
+    async def get_device_info(self):
+        return {"FSFreeBytes": str(self.free)}
 
     async def get_file_contents(self, path):
         return self.files[path]
@@ -186,6 +203,41 @@ def test_music_still_lists_without_a_library(phone, library):
 def test_no_music(phone):
     phone(PHOTOS)
     assert run(device.list_music("u", quiet)).tracks == []
+
+
+@pytest.fixture
+def album(tmp_path):
+    folder = tmp_path / "Mix"
+    (folder / "CD 1").mkdir(parents=True)
+    for name, data in (("one.mp3", b"one"), ("CD 1/Café.flac", b"two"), ("cover.jpg", b"x"), ("._one.mp3", b"x"),
+                       ("locked.m4p", b"x")):
+        (folder / name).write_bytes(data)
+    return folder
+
+
+def test_add_music_keeps_folders_and_never_overwrites(phone, album, tmp_path):
+    afc = phone({"/Documents/Mix/one.mp3": b"different"})
+    result = run(device.add_music("u", "vlc", [album, tmp_path / "Mix/one.mp3"], quiet))
+    assert (result.copied, result.failed) == (3, [])
+    assert afc.files == {"/Documents/Mix/one.mp3": b"different", "/Documents/Mix/one (1).mp3": b"one",
+                         "/Documents/Mix/CD 1/Café.flac": b"two", "/Documents/one.mp3": b"one"}
+    again = run(device.add_music("u", "vlc", [album], quiet))
+    assert (again.copied, again.already_there) == (0, 2)
+
+
+def test_add_music_leaves_no_partial_files(phone, album):
+    afc = phone({}, {"one.mp3": pmd.AfcException("no", 1)})
+    result = run(device.add_music("u", "vlc", [album], quiet))
+    assert result.copied == 1 and "one.mp3" in result.failed[0]
+    assert list(afc.files) == ["/Documents/Mix/CD 1/Café.flac"]
+
+
+def test_add_music_checks_space_first(phone, album):
+    afc = phone({})
+    afc.free = 1
+    with pytest.raises(pmd.NotEnoughDiskSpaceError):
+        run(device.add_music("u", "vlc", [album], quiet))
+    assert afc.files == {}
 
 
 def test_safe_name():

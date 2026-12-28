@@ -179,7 +179,7 @@ class MainWindow(QMainWindow):
         box.exec()
         return box.clickedButton() is yes
 
-    def copied(self, result: device.CopyResult):
+    def copied(self, result: device.CopyResult, after: str = ""):
         text = f"{result.copied} copied."
         if result.already_there:
             text += f" {result.already_there} were already there."
@@ -188,7 +188,7 @@ class MainWindow(QMainWindow):
             more = f"\n…and {len(result.failed) - 12} more" if len(result.failed) > 12 else ""
             self.problem("Some files weren't copied", f"{text}\n\n{shown}{more}")
         else:
-            self.tell("Copy finished", text)
+            self.tell("Copy finished", f"{text} {after}".strip())
 
     def closeEvent(self, event: QCloseEvent):
         if self.job and not self.confirm("Stop and close?", "A job is still running and will be left unfinished.",

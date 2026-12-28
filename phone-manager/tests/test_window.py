@@ -138,3 +138,27 @@ def test_failure_is_shown_and_buttons_return(qapp, window, monkeypatch):
     assert not window.backups.back_up.isEnabled()
     wait(qapp, lambda: window.job is None)
     assert "cable" in window.said[0][1] and window.backups.back_up.isEnabled()
+
+
+def test_add_music_chooses_a_player(qapp, window, monkeypatch, tmp_path):
+    window._devices([PHONE])
+    sent, offered = [], []
+
+    async def add(udid, bundle, paths, progress):
+        sent.append((udid, bundle, paths))
+        return device.CopyResult(copied=2)
+
+    def pick(*args):
+        offered.append(args[3])
+        return "VLC", True
+    monkeypatch.setattr(device, "add_music", add)
+    monkeypatch.setattr(QInputDialog, "getItem", pick)
+    window.music.add_music([tmp_path])
+    wait(qapp, lambda: window.said)
+    assert offered == [["VLC"]] and sent == [("UDID", "org.vlc", [tmp_path])]
+    assert "2 copied. Open VLC" in window.said[0][1]
+
+    monkeypatch.setattr(device, "list_apps", answer(APPS[1:]))  # nothing that takes files
+    window.music.add_music([tmp_path])
+    wait(qapp, lambda: len(window.said) == 2)
+    assert "Install" in window.said[1][0] and len(sent) == 1
